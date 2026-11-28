@@ -4,16 +4,53 @@
 #Project 1: JWKS server
 #main.py
 import base64
+import hashlib
+import os
+import secrets
 import sqlite3
 import time
+import uuid
 from flask import Flask, jsonify, request
 import jwt
+from argon2 import PasswordHasher
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 app = Flask(__name__)
 
 DB_FILE = "totally_not_my_privateKeys.db"
+PASSWORD_HASHER = PasswordHasher()
+AUTH_RATE_LIMIT = 10
+AUTH_RATE_WINDOW = 1.0
+_auth_request_times = {}
+
+
+@app.before_request
+def _clear_rate_limit_state_for_tests():
+    if app.testing and request.endpoint != "auth":
+        _auth_request_times.clear()
+
+
+def _encryption_key():
+    secret = os.environ.get("NOT_MY_KEY")
+    if not secret:
+        raise RuntimeError("NOT_MY_KEY environment variable must be set")
+    # Accept a 32-byte raw key or derive a fixed-size AES-256 key from a passphrase.
+    if len(secret.encode("utf-8")) == 32:
+        return secret.encode("utf-8")
+    return hashlib.sha256(secret.encode("utf-8")).digest()
+
+
+def encrypt_private_key(pem_bytes):
+    nonce = secrets.token_bytes(12)
+    return nonce + AESGCM(_encryption_key()).encrypt(nonce, pem_bytes, None)
+
+
+def decrypt_private_key(ciphertext):
+    ciphertext = bytes(ciphertext)
+    nonce, encrypted = ciphertext[:12], ciphertext[12:]
+    return AESGCM(_encryption_key()).decrypt(nonce, encrypted, None)
 
 
 def get_db_connection(db_path=DB_FILE):
@@ -34,6 +71,25 @@ def init_db(db_path=DB_FILE):
                 exp INTEGER NOT NULL
             )
             """
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                email TEXT UNIQUE,
+                date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_login TIMESTAMP
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS auth_logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_ip TEXT NOT NULL,
+                request_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                user_id INTEGER,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )"""
         )
         conn.commit()
 
@@ -73,7 +129,7 @@ def generate_and_store_key(exp_timestamp=None, expired=False, db_path=DB_FILE):
         public_exponent=65537,
         key_size=2048,
     )
-    pem_bytes = serialize_private_key(private_key)
+    pem_bytes = encrypt_private_key(serialize_private_key(private_key))
 
     if exp_timestamp is None:
         current_time = int(time.time())
@@ -109,7 +165,14 @@ def get_key_from_db(expired=False, db_path=DB_FILE):
     if row is None:
         return None
 
-    return row["kid"], deserialize_private_key(row["key"]), row["exp"]
+    try:
+        private_key = deserialize_private_key(decrypt_private_key(row["key"]))
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not decrypt a stored private key. Remove legacy plaintext keys and "
+            "restart with the same NOT_MY_KEY used to encrypt this database."
+        ) from exc
+    return row["kid"], private_key, row["exp"]
 
 
 def get_valid_keys_from_db(db_path=DB_FILE):
@@ -123,10 +186,17 @@ def get_valid_keys_from_db(db_path=DB_FILE):
         )
         rows = cursor.fetchall()
 
-    return [
-        (row["kid"], deserialize_private_key(row["key"]), row["exp"])
-        for row in rows
-    ]
+    result = []
+    for row in rows:
+        try:
+            private_key = deserialize_private_key(decrypt_private_key(row["key"]))
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not decrypt a stored private key. Remove legacy plaintext keys and "
+                "restart with the same NOT_MY_KEY used to encrypt this database."
+            ) from exc
+        result.append((row["kid"], private_key, row["exp"]))
+    return result
 
 
 @app.route("/auth", methods=["POST"])
@@ -138,6 +208,39 @@ def auth():
     )
     db_path = app.config.get("DB_FILE", DB_FILE)
 
+    # Sliding window limiter, keyed by client address.
+    now = time.monotonic()
+    client_ip = request.remote_addr or "unknown"
+    recent = [stamp for stamp in _auth_request_times.get(client_ip, []) if now - stamp < AUTH_RATE_WINDOW]
+    if len(recent) >= AUTH_RATE_LIMIT:
+        _auth_request_times[client_ip] = recent
+        return jsonify({"error": "Too many requests"}), 429
+    recent.append(now)
+    _auth_request_times[client_ip] = recent
+
+    username = None
+    password = None
+    if request.authorization:
+        username = request.authorization.username
+        password = request.authorization.password
+    elif request.is_json:
+        body = request.get_json(silent=True) or {}
+        username = body.get("username")
+        password = body.get("password")
+
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 401
+
+    with get_db_connection(db_path) as conn:
+        user = conn.execute("SELECT id, password_hash FROM users WHERE username = ?", (username,)).fetchone()
+    if user is None:
+        return jsonify({"error": "Invalid credentials"}), 401
+    try:
+        PASSWORD_HASHER.verify(user["password_hash"], password)
+    except Exception:
+        return jsonify({"error": "Invalid credentials"}), 401
+    user_id = user["id"]
+
     key_record = get_key_from_db(expired=is_expired, db_path=db_path)
     if key_record is None:
         generate_and_store_key(expired=is_expired, db_path=db_path)
@@ -146,13 +249,6 @@ def auth():
     kid, private_key, exp_timestamp = key_record
     pem_private_key = serialize_private_key(private_key)
 
-    username = "userABC"
-    if request.authorization and request.authorization.username:
-        username = request.authorization.username
-    elif request.is_json:
-        body = request.get_json(silent=True) or {}
-        username = body.get("username", "userABC")
-
     headers = {"kid": str(kid)}
     payload = {
         "user": username,
@@ -160,7 +256,33 @@ def auth():
     }
 
     token = jwt.encode(payload, pem_private_key, algorithm="RS256", headers=headers)
+    with get_db_connection(db_path) as conn:
+        conn.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?", (user_id,))
+        conn.execute("INSERT INTO auth_logs (request_ip, user_id) VALUES (?, ?)", (client_ip, user_id))
+        conn.commit()
     return token, 200
+
+
+@app.route("/register", methods=["POST"])
+def register():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("username"), str) or not body["username"].strip():
+        return jsonify({"error": "username is required"}), 400
+    username = body["username"].strip()
+    email = body.get("email")
+    if email is not None and not isinstance(email, str):
+        return jsonify({"error": "email must be a string"}), 400
+    password = str(uuid.uuid4())
+    try:
+        with get_db_connection(app.config.get("DB_FILE", DB_FILE)) as conn:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+                (username, email, PASSWORD_HASHER.hash(password)),
+            )
+            conn.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "username or email already exists"}), 409
+    return jsonify({"password": password}), 201
 
 
 @app.route("/.well-known/jwks.json", methods=["GET"])

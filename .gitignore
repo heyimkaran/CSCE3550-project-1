@@ -20,6 +20,9 @@ coverage.xml
 # Testing Binaries & Archives
 gradebot
 *.tar.gz
+*.db
+!*.db.example
+.env
 
 # macOS System Files
 .DS_Store

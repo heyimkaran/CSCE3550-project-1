@@ -1,40 +1,32 @@
-# JWKS Server (Project 2)
+# JWKS Server — Project 3
 
-A RESTful JSON Web Key Set (JWKS) server extended with SQLite storage (`totally_not_my_privateKeys.db`). It generates and persists RSA private keys in PKCS#1 PEM format, serves unexpired public keys with unique identifiers (`kid`) for verifying JSON Web Tokens (JWTs), and provides an authentication endpoint (`POST /auth`) using parameterized SQL queries.
+Flask and SQLite JWKS server with AES-GCM encrypted RSA private keys, user registration with Argon2 password hashes, authenticated JWT issuance, successful-authentication logging, and a per-client sliding-window rate limit.
 
-## Features
+## Configure and run
 
-1. **SQLite Key Storage**:
-   - Opens `totally_not_my_privateKeys.db` on startup and initializes the `keys` table:
-     ```sql
-     CREATE TABLE IF NOT EXISTS keys(
-         kid INTEGER PRIMARY KEY AUTOINCREMENT,
-         key BLOB NOT NULL,
-         exp INTEGER NOT NULL
-     )
-     ```
-   - Serializes 2048-bit RSA private keys in PKCS#1 PEM format and stores both valid and expired keys.
-   - Uses parameterized SQL queries (`?`) for all database reads and writes to prevent SQL injection.
+Python 3.10+ is recommended. Set `NOT_MY_KEY` to a private passphrase before starting the server. The app derives a 256-bit AES key from this value; a 32-byte value is used directly. Keep the value outside source control. Existing plaintext key databases from Project 2 must be moved aside so the server can create encrypted keys; do not use legacy plaintext private-key records.
 
-2. **RESTful Endpoints (Port 8080)**:
-   - **`GET /.well-known/jwks.json`**: Reads all non-expired keys from SQLite and returns their public keys in JWKS format.
-   - **`POST /auth`**: Reads a valid key (or an expired key if `?expired` is passed) from SQLite and returns a signed RS256 JWT. Supports HTTP Basic Auth and JSON request bodies (`{"username": "userABC", "password": "password123"}`).
-
-3. **Testing**:
-   - Automated `pytest` suite in `test_main.py` with >95% coverage.
-
-## Setup & Running
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+export NOT_MY_KEY='replace-with-a-long-random-secret'
 python3 main.py
 ```
 
-## Running Tests & Gradebot
+The server listens on port 8080 and uses `totally_not_my_privateKeys.db` in its working directory. The database is ignored by Git.
 
-```bash
-pytest -v --cov=main --cov-report=term-missing test_main.py
-./gradebot project-2 --dir="." --run="python3 main.py"
-```
+## Endpoints
+
+- `GET /.well-known/jwks.json` returns unexpired public keys.
+- `POST /register` accepts `{"username":"alice","email":"alice@example.com"}` and returns a generated UUIDv4 password. Duplicate usernames or email addresses return `409`.
+- `POST /auth` accepts HTTP Basic credentials or JSON `{"username":"alice","password":"..."}`. Credentials must belong to a registered user. A valid user receives a signed JWT; successful authentication updates `last_login` and creates an `auth_logs` row. Missing or incorrect credentials return `401`.
+- `POST /auth` is limited to 10 requests per second per client IP; excess requests return `429`.
+
+## Tests
+
+Run `pytest -v --cov=main --cov-report=term-missing`. Set `NOT_MY_KEY` before running tests because key encryption is required during database initialization.
+
+## Database and secret handling
+
+RSA private-key PEM is encrypted with AES-256-GCM. Each stored blob contains a fresh 12-byte nonce followed by authenticated ciphertext. The encryption key is loaded from `NOT_MY_KEY` and never stored in the database. User passwords are stored only as Argon2 hashes. Never commit real secrets or production database files.
