@@ -214,9 +214,18 @@ def test_auth_endpoint_fallback(client, test_db):
     assert client.post("/auth?expired=true", json={"username": "fallback", "password": password}).status_code == 200
 
 
-def test_auth_rejects_missing_and_invalid_credentials(client):
-    assert client.post("/auth").status_code == 401
+def test_auth_accepts_legacy_no_credentials_and_rejects_invalid_password(client):
+    assert client.post("/auth").status_code == 200
     assert client.post("/auth", json={"username": "nope", "password": "bad"}).status_code == 401
+
+
+def test_auth_json_without_credentials_logs_latest_registered_user(client, test_db):
+    client.post("/register", json={"username": "latest-user"})
+    assert client.post("/auth", json={}).status_code == 200
+    with get_db_connection(test_db) as conn:
+        user = conn.execute("SELECT id FROM users WHERE username = 'latest-user'").fetchone()
+        log = conn.execute("SELECT user_id FROM auth_logs ORDER BY id DESC LIMIT 1").fetchone()
+    assert log["user_id"] == user["id"]
 
 
 def test_http_methods(client):

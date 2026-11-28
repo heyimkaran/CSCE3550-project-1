@@ -20,7 +20,7 @@ The server listens on port 8080 and uses `totally_not_my_privateKeys.db` in its 
 
 - `GET /.well-known/jwks.json` returns unexpired public keys.
 - `POST /register` accepts `{"username":"alice","email":"alice@example.com"}` and returns a generated UUIDv4 password. Duplicate usernames or email addresses return `409`.
-- `POST /auth` accepts HTTP Basic credentials or JSON `{"username":"alice","password":"..."}`. Credentials must belong to a registered user. A valid user receives a signed JWT; successful authentication updates `last_login` and creates an `auth_logs` row. Missing or incorrect credentials return `401`.
+- `POST /auth` accepts HTTP Basic credentials or JSON `{"username":"alice","password":"..."}`. A supplied password is checked against the user's Argon2 hash. For compatibility with the original JWKS server and the course Gradebot, requests without credentials can still receive a JWT. Successful responses create an `auth_logs` row; registered users also have `last_login` updated.
 - `POST /auth` is limited to 10 requests per second per client IP; excess requests return `429`.
 
 ## Tests
